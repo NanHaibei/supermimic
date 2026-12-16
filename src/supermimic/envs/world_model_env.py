@@ -8,13 +8,14 @@ after ``reset()``.
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from tensordict import TensorDict
 
 from supermimic.tasks.task_spec import TaskSpec, build_actor_obs_td
 from supermimic.utils.tracking_reward import tracking_reward
+from supermimic.utils.helpers import get_motion_command
 
 if TYPE_CHECKING:
   from mjlab.rl import RslRlVecEnvWrapper
@@ -59,7 +60,7 @@ class WorldModelEnv:
     )
 
     # Reference-motion buffers.
-    motion_cmd = env.unwrapped.command_manager.get_term("motion")
+    motion_cmd = get_motion_command(env.unwrapped)
     self.motion = motion_cmd.motion
     self._anchor_index = motion_cmd.motion_anchor_body_index
 
@@ -194,4 +195,8 @@ def sample_start(
   if history_length == 1:
     return buffer.sample(1, batch_size).squeeze(1)
   window, padded = buffer.sample_causal(history_length, batch_size)
-  return window[:, -1].set("sensor_window", window["actor_obs"]).set("pad_mask", padded)
+  return (
+    cast(TensorDict, window[:, -1])
+    .set("sensor_window", window["actor_obs"])
+    .set("pad_mask", padded)
+  )

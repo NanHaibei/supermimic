@@ -33,6 +33,7 @@ from supermimic.tasks.task_spec import (
 )
 from supermimic.utils.helpers import (
   extract_action_scale_offset,
+  get_motion_command,
   unpack_obs_dims,
 )
 from supermimic.utils.logger import Logger
@@ -55,7 +56,7 @@ class SuperMimicRunnerCfg:
   headless: bool = True
   buffer_size: int = 1000
   representation: str = "gencoord"  # "gencoord" or "maxcoord"
-  actor_obs: str = "rep_state"  # "rep_state" or "proprio"
+  actor_obs: Literal["rep_state", "proprio"] = "rep_state"
   log_interval: int = 10
   save_interval: int = 1000
   history_length: int = 1
@@ -76,7 +77,7 @@ class SuperMimicRunnerCfg:
     default_factory=lambda: {"motion": 1.0, "velocity": 0.0}
   )
   """Fractional slot allocation per task. Must sum to 1.0."""
-  policy: BpttCfg | ActorCriticCfg = field(default_factory=ActorCriticCfg)
+  policy: BpttCfg | ActorCriticCfg = field(default_factory=ActorCriticPolicyLearnerCfg)
 
   sampling_mode: Literal["uniform", "adaptive", "start", "return"] = "return"
   """RSI reset distribution: 'return' (concentrate resets on the bins where the
@@ -122,11 +123,13 @@ def build_world_model(
     )
 
   obs, _ = env.reset()
+  # 获取 obs 的维度信息，包括状态维度、目标维度
   num_full_state, num_goals = unpack_obs_dims(obs)
   num_actions = env.num_actions
 
   print(f"[INFO] State Dim: {num_full_state}, Goal Dim: {num_goals}")
 
+  # 获取仿真上下文的维度信息
   sim_context = SimContext.from_env(env.unwrapped)
   sim_ctx_dim = sim_context.output_dim
   print(
@@ -134,6 +137,8 @@ def build_world_model(
   )
 
   default_joint_pos = env.unwrapped.scene["robot"].data.default_joint_pos[0].to(device)
+
+  # 从完整状态中生成网络的输入
   representation = create_representation(
     cfg.representation,
     num_full_state,
@@ -152,7 +157,10 @@ def build_world_model(
     f"pred={representation.prediction_dim})"
   )
 
+  # 从环境中读取scale和offset
   action_scale, action_offset = extract_action_scale_offset(env)
+
+  # 世界模型核心
   dynamics = Dynamics(
     representation,
     num_actions,
@@ -205,7 +213,7 @@ def load_wandb_checkpoint(wandb_run_path: str, wm: WorldModel, device: str) -> N
 class Ratio:
   def __init__(self, ratio: float) -> None:
     self._ratio = ratio
-    self._prev: int | None = None
+    self._prev: float | None = None
 
   def __call__(self, step: int) -> int:
     step = int(step)
@@ -267,7 +275,7 @@ class SuperMimicRunner:
       load_wandb_checkpoint(self.cfg.wandb_run_path, wm, self.device)
 
     self.action_manager = self.env.unwrapped.action_manager
-    self.motion_cmd = self.env.unwrapped.command_manager.get_term("motion")
+    self.motion_cmd = get_motion_command(self.env.unwrapped)
     self.motion = self.motion_cmd.motion
 
     self.replay_buffer = ReplayBuffer(
@@ -345,8 +353,7 @@ class SuperMimicRunner:
   ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict[str, object]]:
     """Step the env, write the transition to the replay buffer and queue
     ``actor_td`` for the actor-normalizer update."""
-    motion_cmd = self.env.unwrapped.command_manager.get_term("motion")
-    motion_times = motion_cmd.time_steps.clone()
+    motion_times = self.motion_cmd.time_steps.clone()
 
     raw_actions = actions.detach().clone()
     prev_action = self.action_manager.action.clone()
@@ -400,7 +407,7 @@ class SuperMimicRunner:
     }
 
     default_name = f"{self.task_id}-{log_dir.name}"
-    wandb.init(
+    run = wandb.init(
       project=self.cfg.wandb_project,
       name=self.cfg.run_name or default_name,
       config=wandb_config,
@@ -414,7 +421,7 @@ class SuperMimicRunner:
           name = name + ":latest"
         print(f"[INFO] Linking registry artifact: {name}")
         artifact = api.artifact(name)
-        wandb.run.use_artifact(artifact)
+        run.use_artifact(artifact)
 
   def _cleanup(self) -> None:
     """Close environment and finish W&B run."""
@@ -665,7 +672,7 @@ class SuperMimicRunner:
             actor=self.policy_learner.actor,
             env=self.env.unwrapped,
             path=str(log_dir),
-            run_name=wandb.run.name,
+            run_name=wandb.run.name or log_dir.name,
             term_widths=self._representation.proprio_term_widths(self._num_actions),
           )
         upload = uploader.submit(log_model_artifact, checkpoint_files)

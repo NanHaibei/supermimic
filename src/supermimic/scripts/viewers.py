@@ -7,13 +7,15 @@ predictions as ghost entities on top of the ground-truth simulation.
 from __future__ import annotations
 
 import copy
+from typing import TYPE_CHECKING
 
-import mujoco
 import numpy as np
 import torch
+from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer
+from mjlab.viewer.base import BaseViewer
 
-from supermimic.models import Dynamics
+from supermimic.models import Dynamics, MultiEncoderAE
 from supermimic.representations import (
   MaxCoordRepresentation,
   StateRepresentation,
@@ -26,16 +28,23 @@ from supermimic.tasks.task_spec import (
   TaskSpec,
   build_actor_obs_td,
 )
+from supermimic.utils.helpers import get_motion_command
+
+if TYPE_CHECKING:
+  from mujoco._structs import MjModel
 
 
-def create_wm_vis_model(base_model: mujoco.MjModel) -> mujoco.MjModel:
+def create_wm_vis_model(base_model: MjModel) -> MjModel:
   model = copy.deepcopy(base_model)
   model.geom_rgba[:, 3] = 0.8
   model.geom_rgba[:, 0:3] = [0.5, 0.5, 0.8]
   return model
 
 
-class SuperMimicViewerMixin:
+class SuperMimicViewerMixin(BaseViewer):
+  env: RslRlVecEnvWrapper
+  policy: MultiEncoderAE
+
   def setup_supermimic(
     self,
     dynamics: Dynamics,
@@ -59,7 +68,7 @@ class SuperMimicViewerMixin:
       for name, ts in self.task_specs.items()
       if ts.raw_goal_dim > 0
     }
-    motion = self.env.unwrapped.command_manager.get_term("motion").motion
+    motion = get_motion_command(self.env.unwrapped).motion
     self._replay_goal_tables: dict[str, torch.Tensor] = {
       name: ts.precompute_replay_goal(motion).to(device)
       for name, ts in self.task_specs.items()
@@ -87,7 +96,7 @@ class SuperMimicViewerMixin:
 
     # For per-body tracking: map entity-local body indexes to MuJoCo body IDs
     if isinstance(self.representation, MaxCoordRepresentation):
-      motion_cmd = self.env.unwrapped.command_manager.get_term("motion")
+      motion_cmd = get_motion_command(self.env.unwrapped)
       entity_body_indexes = motion_cmd.body_indexes
       mj_body_ids = motion_cmd.robot.indexing.body_ids[entity_body_indexes]
       self.mj_body_ids = mj_body_ids.cpu().numpy()
@@ -136,7 +145,7 @@ class SuperMimicViewerMixin:
       return extract_actor_goal(curr_goals)
     ts = self.task_specs[self.current_task]
     if self._replay_mode.get(self.current_task, False):
-      motion_cmd = self.env.unwrapped.command_manager.get_term("motion")
+      motion_cmd = get_motion_command(self.env.unwrapped)
       t = (
         motion_cmd.time_steps[0]
         .long()
@@ -146,10 +155,11 @@ class SuperMimicViewerMixin:
       raw = raw.expand(aux_state.shape[0], -1)
     else:
       raw = self._raw_goal_state[self.current_task].expand(aux_state.shape[0], -1)
+    assert ts.build_inference_goal_obs is not None
     return ts.build_inference_goal_obs(raw)
 
   def setup_wm_visualizer(
-    self, wm_vis_model: mujoco.MjModel, *, update_every_n_frames: int | None = None
+    self, wm_vis_model: MjModel, *, update_every_n_frames: int | None = None
   ) -> None:
     self.wm_vis_model = wm_vis_model
     self.wm_vis_qpos = None
@@ -169,15 +179,17 @@ class SuperMimicViewerMixin:
     base_env = self.env.unwrapped
     original_vis_callback = base_env.update_visualizers
 
-    def combined_vis_callback(viz):
-      original_vis_callback(viz)
+    def combined_vis_callback(visualizer):
+      original_vis_callback(visualizer)
       if (
-        update_every_n_frames is not None and self._counter % update_every_n_frames != 0
+        update_every_n_frames is not None
+        and isinstance(self, ViserPlayViewer)
+        and self._counter % update_every_n_frames != 0
       ):
         return
       if isinstance(self.representation, MaxCoordRepresentation):
         if self.wm_vis_xpos is not None:
-          viz.add_ghost_bodies(
+          visualizer.add_ghost_bodies(
             model=self.wm_vis_model,
             body_ids=self.mj_body_ids,
             body_xpos=self.wm_vis_xpos,
@@ -186,7 +198,7 @@ class SuperMimicViewerMixin:
           )
       else:
         if self.wm_vis_qpos is not None:
-          viz.add_ghost_entity(
+          visualizer.add_ghost_entity(
             self.wm_vis_qpos,
             model=self.wm_vis_model,
             mocap_pos=self.wm_vis_mocap_pos,
@@ -221,11 +233,15 @@ class SuperMimicViewerMixin:
         curr_gt_states, curr_goals = obs["full_state"], obs["goal"]
 
         # Pre-step motion frame for the WM goal; env.step advances time_steps below.
-        motion_cmd = self.env.unwrapped.command_manager.get_term("motion")
+        motion_cmd = get_motion_command(self.env.unwrapped)
         wm_motion_times = motion_cmd.time_steps.clone()
 
         # Initialize wm state at start of rollout (or if reset)
-        if self.curr_wm_aux is None or self.step_in_rollout == 0:
+        if (
+          self.curr_wm_aux is None
+          or self.curr_pred_rep_state is None
+          or self.step_in_rollout == 0
+        ):
           self.curr_wm_aux = self.representation.extract_aux_state(curr_gt_states)
           self.curr_pred_rep_state = self.representation.represent(curr_gt_states)
           self.sim_ctx = self.sim_context.read(self.env.unwrapped)
@@ -463,13 +479,13 @@ class SuperMimicViserViewer(SuperMimicViewerMixin, ViserPlayViewer):
 
   def _apply_selected_clip(self) -> None:
     """Override robot state to a random frame within the selected clip."""
-    motion_cmd = self.env.unwrapped.command_manager.get_term("motion")
+    motion_cmd = get_motion_command(self.env.unwrapped)
     motion = motion_cmd.motion
 
     idx = self._selected_clip_idx
     clip_start = 0 if idx == 0 else motion.motion_ends[idx - 1].item()
     clip_end = motion.motion_ends[idx].item()
-    frame = torch.randint(clip_start, clip_end, (1,)).item()
+    frame = int(torch.randint(int(clip_start), int(clip_end), (1,)).item())
     motion_cmd.reset_to_frame(torch.tensor([0], device=self.env.device), frame)
 
     base_env = self.env.unwrapped

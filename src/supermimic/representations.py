@@ -35,6 +35,7 @@ from supermimic.utils.gencoord_helpers import (
   rep_state_dim_from_num_joints,
 )
 from supermimic.utils.helpers import (
+  get_motion_command,
   quat_integrate,
   quat_to_rot6d,
   rodrigues_apply,
@@ -59,12 +60,12 @@ def create_representation(
   dt: float,
   decimation: int,
   default_joint_pos: torch.Tensor,
-  actor_obs_mode: str,
+  actor_obs_mode: Literal["rep_state", "proprio"],
 ) -> StateRepresentation:
   """Create a state representation wired up for training."""
   if name == "gencoord":
-    num_joints = infer_num_joints_from_state_dim(full_state_dim)
-    rep: StateRepresentation = GenCoordRepresentation(num_joints, default_joint_pos)
+    num_joints = infer_num_joints_from_state_dim(full_state_dim) # 推断关节数量
+    rep: StateRepresentation = GenCoordRepresentation(num_joints, default_joint_pos) # 创建 GenCoordRepresentation 实例
   elif name == "maxcoord":
     if full_state_dim % 13 != 0:
       raise ValueError(
@@ -79,7 +80,7 @@ def create_representation(
   if actor_obs_mode == "proprio":
     rep.register_buffer(
       "_proprio_noise_bounds",
-      rep.proprio_noise_bounds(num_actions, default_joint_pos.device),
+      rep.proprio_noise_bounds(num_actions, default_joint_pos.device), # 给本体感知加噪声
       persistent=False,
     )
   rep.dt = dt
@@ -248,6 +249,8 @@ class StateRepresentation(nn.Module, ABC):
     LOSS_WEIGHT_CONFIG: dict[str, str]
   """
 
+  dt: float
+  _proprio_noise_bounds: torch.Tensor
   full_state_dim: int
   rep_state_dim: int
   prediction_dim: int
@@ -433,7 +436,7 @@ class GenCoordRepresentation(StateRepresentation):
     self.fk: ForwardKinematics  # set by bind
 
   def bind(self, env: ManagerBasedRlEnv, sim_context: SimContext) -> None:
-    self.fk = env.command_manager.get_term("motion").motion.fk
+    self.fk = get_motion_command(env).motion.fk
 
   def represent(self, full_state: torch.Tensor) -> torch.Tensor:
     flat = full_state.reshape(-1, self.full_state_dim)
@@ -445,9 +448,9 @@ class GenCoordRepresentation(StateRepresentation):
 
   def apply_prediction(
     self,
-    aux_state: torch.Tensor,
-    curr_rep_state: torch.Tensor,
-    prediction: torch.Tensor,
+    aux_state: torch.Tensor, # 辅助状态，包括位置、四元数
+    curr_rep_state: torch.Tensor, # 可以当作本体状态
+    prediction: torch.Tensor, # 35维神经网络预测结果
     dt: float,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Semi-implicit joint-space integration of accel-level predictions.
@@ -463,27 +466,27 @@ class GenCoordRepresentation(StateRepresentation):
     N = self.num_joints
     c = self.substep_coeff
     _, _, v_b, w_b, qj, vj = decompose_rep_state(curr_rep_state)
-    dv_b = prediction[..., 0:3]
-    dw_b = prediction[..., 3:6]
-    dvj = prediction[..., 6 : 6 + N]
+    dv_b = prediction[..., 0:3] # 3维   根节点线速度变化量
+    dw_b = prediction[..., 3:6] # 3维   根节点角速度变化量
+    dvj = prediction[..., 6 : 6 + N] # 29维  关节角速度变化量
 
-    next_v_cur = v_b + dv_b  # next twist, expressed in the current root frame
-    next_w_cur = w_b + dw_b
-    next_vj = vj + dvj
-    next_qj = qj + (vj + c * dvj) * dt
+    next_v_cur = v_b + dv_b  # 下一帧的 base 速度
+    next_w_cur = w_b + dw_b  # 下一帧的 base 角速度
+    next_vj = vj + dvj # 下一帧的关节角速度
+    next_qj = qj + (vj + c * dvj) * dt # 下一帧的关节角度，考虑了decimation、半隐式积分
 
-    root_pos = aux_state[..., :3]
+    root_pos = aux_state[..., :3] # 获取当前base的位置和四元数
     root_quat = aux_state[..., 3:7]
-    v_global = quat_apply(root_quat, next_v_cur)
+    v_global = quat_apply(root_quat, next_v_cur) # 将当前base速度、角速度转换到世界坐标系下
     w_global = quat_apply(root_quat, next_w_cur)
-    v_pose = quat_apply(root_quat, v_b + c * dv_b)
+    v_pose = quat_apply(root_quat, v_b + c * dv_b) # 用于计算位置变化的等效速度、角速度
     w_pose = quat_apply(root_quat, w_b + c * dw_b)
-    next_root_pos = root_pos + v_pose * dt
+    next_root_pos = root_pos + v_pose * dt # 更新base的位置、姿态
     next_root_quat = quat_integrate(root_quat, w_pose, dt)
 
-    next_v_b = quat_apply_inverse(next_root_quat, v_global)
+    next_v_b = quat_apply_inverse(next_root_quat, v_global) # 将速度、角速度转换到下一时刻的机体坐标系
     next_w_b = quat_apply_inverse(next_root_quat, w_global)
-    world_down = torch.zeros_like(v_global)
+    world_down = torch.zeros_like(v_global) # 计算下一时刻的投影重力方向
     world_down[..., 2] = -1.0
     next_g_b = quat_apply_inverse(next_root_quat, world_down)
 
@@ -575,13 +578,15 @@ class MaxCoordRepresentation(StateRepresentation):
     self.rep_state_dim = maxcoord_rep_state_dim(num_bodies)
     self.prediction_dim = maxcoord_prediction_dim(num_bodies)
     self.num_joints = default_joint_pos.shape[0]
+    self._default_joint_pos: torch.Tensor
+    self._gravity_w: torch.Tensor
     self.register_buffer("_default_joint_pos", default_joint_pos, persistent=False)
     self.analytic_ik: AnalyticIK  # set by bind
     self._encoder_bias: tuple[slice, SimContext] | None = None
 
   def bind(self, env: ManagerBasedRlEnv, sim_context: SimContext) -> None:
     robot = env.scene["robot"]
-    motion = env.command_manager.get_term("motion")
+    motion = get_motion_command(env)
     self.analytic_ik = AnalyticIK(
       env.sim.mj_model,
       robot.indexing.body_ids,

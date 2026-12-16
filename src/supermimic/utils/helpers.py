@@ -7,22 +7,40 @@ Representation-specific helpers live in dedicated modules:
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, cast
+
 import torch
 from mjlab.utils.lab_api.math import matrix_from_quat, quat_mul
 
+if TYPE_CHECKING:
+  from mjlab.envs import ManagerBasedRlEnv
+  from mjlab.envs.mdp.actions.actions import BaseAction
+  from mjlab.rl import RslRlVecEnvWrapper
+  from mjlab.tasks.tracking.mdp.commands import MotionCommand
+  from tensordict import TensorDict
 
-def extract_action_scale_offset(env: object) -> tuple[torch.Tensor, torch.Tensor]:
+
+def get_motion_command(env: ManagerBasedRlEnv) -> MotionCommand:
+  """All SuperMimic tasks register a MotionCommand under this key."""
+  return cast("MotionCommand", env.command_manager.get_term("motion"))
+
+
+def extract_action_scale_offset(
+  env: RslRlVecEnvWrapper,
+) -> tuple[torch.Tensor, torch.Tensor]:
   """Extract action scale and default offset from an env's action manager.
 
   Returns 1-D tensors (squeezed to a single row if batched).
   """
   action_manager = env.unwrapped.action_manager
-  action_term = action_manager.get_term(action_manager.active_terms[0])
+  action_term = cast(
+    "BaseAction", action_manager.get_term(action_manager.active_terms[0])
+  )
   device = env.unwrapped.device
-  scale = action_term.scale.to(device).float()
+  scale = torch.as_tensor(action_term.scale, device=device, dtype=torch.float32)
   if scale.dim() > 1:
     scale = scale[0:1]
-  offset = action_term._offset.to(device).float()
+  offset = torch.as_tensor(action_term.offset, device=device, dtype=torch.float32)
   if offset.dim() > 1:
     offset = offset[0:1]
   return scale, offset
@@ -129,13 +147,13 @@ def quat_to_rot6d(quat: torch.Tensor) -> torch.Tensor:
   return mat[..., :2].flatten(-2, -1)  # (..., 6)
 
 
-def unpack_obs_dims(obs: object) -> tuple[int, int]:
+def unpack_obs_dims(obs: TensorDict | torch.Tensor) -> tuple[int, int]:
   """Extract full_state and goal dimensions from observations.
 
   Handles both TensorDict (keyed) and raw tensor observations.
   """
-  state_obs = obs["full_state"] if hasattr(obs, "keys") else obs
-  goal_obs = obs["goal"] if hasattr(obs, "keys") else obs
+  state_obs = obs["full_state"] if not isinstance(obs, torch.Tensor) else obs
+  goal_obs = obs["goal"] if not isinstance(obs, torch.Tensor) else obs
   return state_obs.shape[-1], goal_obs.shape[-1]
 
 

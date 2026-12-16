@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Iterable, Sequence
+from typing import cast
 
 import torch
 import torch.nn as nn
 from tensordict import TensorDict
+
+
+def stack_batches(batches: list[TensorDict]) -> TensorDict:
+  """TensorDict.stack also accepts tensors, but our batches are all TensorDicts."""
+  return cast(TensorDict, TensorDict.stack(batches))
 
 
 def build_optimizers(

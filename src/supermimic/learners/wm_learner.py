@@ -14,6 +14,7 @@ from supermimic.learners.learner_utils import (
   _optimize_step,
   build_optimizers,
   graph_state,
+  stack_batches,
 )
 
 if TYPE_CHECKING:
@@ -102,7 +103,7 @@ class WorldModelLearner:
     self.dynamics.train()
     for p in self._all_params:
       p.requires_grad_(True)
-    batches = torch.stack([td.select("state", "action", "sim_ctx") for td in data])
+    batches = stack_batches([td.select("state", "action", "sim_ctx") for td in data])
     return self._captured_update(batches)
 
   def _update_from(self, batches: TensorDict) -> dict[str, torch.Tensor]:

@@ -144,6 +144,7 @@ class EncoderBiasSpec(SimContextSpec):
     params = event_cfg.params
     asset_cfg = params["asset_cfg"]
     self._asset_name = asset_cfg.name
+    assert self._asset_name is not None
     self.dim = env.scene[self._asset_name].num_joints
     return [params["bias_range"]] * self.dim
 
@@ -154,6 +155,9 @@ class EncoderBiasSpec(SimContextSpec):
 
 
 class SimContext(nn.Module):
+  mean: torch.Tensor
+  scale: torch.Tensor
+
   def __init__(self, specs: list[SimContextSpec], ranges: list[tuple[float, float]]):
     super().__init__()
     self.specs = list(specs)
@@ -173,7 +177,7 @@ class SimContext(nn.Module):
       CoMOffsetSpec,
       EncoderBiasSpec,
     )
-    specs = [c() for c in candidates if c.name in env.cfg.events]
+    specs: list[SimContextSpec] = [c() for c in candidates if c.name in env.cfg.events]
     if not specs:
       raise RuntimeError(
         "No sim_ctx specs derived from env.cfg.events. "

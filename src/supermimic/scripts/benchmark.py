@@ -11,6 +11,7 @@ import wandb
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.tasks.registry import load_env_cfg
+from mjlab.tasks.tracking.mdp.commands import MotionCommandCfg
 from mjlab.utils.torch import configure_torch_backends
 
 import supermimic.tasks  # noqa: F401
@@ -77,7 +78,9 @@ def benchmark(cfg: BenchmarkConfig) -> None:
       env_cfg.scene.num_envs = n_envs
 
       if motion_file_path:
-        env_cfg.commands["motion"].motion_file = motion_file_path
+        motion_cfg = env_cfg.commands["motion"]
+        assert isinstance(motion_cfg, MotionCommandCfg)
+        motion_cfg.motion_file = motion_file_path
 
       base_env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
       env = RslRlVecEnvWrapper(base_env)
@@ -87,6 +90,7 @@ def benchmark(cfg: BenchmarkConfig) -> None:
       wm.dynamics.eval()
       representation = wm.representation
 
+      actions = None
       policy = None
       if cfg.use_policy:
         assert policy_state_dict is not None  # use_policy gated the load above
@@ -116,6 +120,7 @@ def benchmark(cfg: BenchmarkConfig) -> None:
             )
             actions = policy(actor_obs)
 
+          assert actions is not None
           obs, _, _, _ = env.step(actions)
 
       if "cuda" in device:

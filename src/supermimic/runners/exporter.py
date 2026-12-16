@@ -141,6 +141,13 @@ class _MotionDeployWrapper(nn.Module):
     command_table: torch.Tensor | None = None,
   ) -> None:
     super().__init__()
+    self._command_table: torch.Tensor
+    self._joint_pos: torch.Tensor
+    self._joint_vel: torch.Tensor
+    self._body_pos_w: torch.Tensor
+    self._body_quat_w: torch.Tensor
+    self._body_lin_vel_w: torch.Tensor
+    self._body_ang_vel_w: torch.Tensor
     self.actor = _SingleEncoderOnnx(actor, task_name, term_widths)
     self._has_command = command_table is not None
     # ONNX ``obs`` width: history-only when a command is appended below, else
@@ -148,7 +155,7 @@ class _MotionDeployWrapper(nn.Module):
     self.obs_input_size = (
       self.actor.hist_size if self._has_command else self.actor.input_size
     )
-    if self._has_command:
+    if command_table is not None:
       self.register_buffer("_command_table", command_table.detach().cpu())
 
     motion = cast(MotionCommand, env.command_manager.get_term("motion")).motion
@@ -223,7 +230,7 @@ def _export_motion(
   wrapper = _MotionDeployWrapper(actor, env, "motion", term_widths)
   onnx_path = _export_motion_graph(wrapper, path, filename)
   metadata = _tracking_metadata(env, run_name)
-  actor_terms = list(metadata["observation_names"])
+  actor_terms = cast(list[str], metadata["observation_names"])
   actor_goal_names = [
     n
     for n in env.observation_manager.active_terms["goal"]
@@ -277,7 +284,7 @@ def _export_velocity(
     filename,
   )
   metadata = get_base_metadata(env, run_name)
-  actor_terms = list(metadata["observation_names"])
+  actor_terms = cast(list[str], metadata["observation_names"])
   metadata["observation_names"] = actor_terms + ["command"]
   metadata["command_names"] = ["twist"]
   metadata["observation_history_lengths"] = [actor.history_length] * len(

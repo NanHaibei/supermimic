@@ -15,6 +15,7 @@ from supermimic.learners.learner_utils import (
   _optimize_step,
   build_optimizers,
   graph_state,
+  stack_batches,
 )
 
 
@@ -58,12 +59,12 @@ def gae_returns(
   return returns
 
 
-class BpttPolicyLearner:
+class BpttPolicyLearner[Actor: nn.Module]:
   """Policy Learner using direct Backpropagation Through Time (BPTT)."""
 
   def __init__(
     self,
-    policy: nn.Module,
+    policy: Actor,
     wm_env: WorldModelEnv,
     cfg: BpttPolicyLearnerCfg,
     device: str = "cpu",
@@ -85,7 +86,7 @@ class BpttPolicyLearner:
     for module in (self.wm_env.dynamics, self.wm_env.representation):
       module.eval()
       module.requires_grad_(False)
-    return self._captured_update(torch.stack(list(starts)))
+    return self._captured_update(stack_batches(list(starts)))
 
   def _update_from(self, starts: TensorDict) -> dict[str, torch.Tensor]:
     totals: dict[str, torch.Tensor] = {}
@@ -100,6 +101,7 @@ class BpttPolicyLearner:
     """Imagine one rollout from ``start`` and take one actor step on its return."""
     cfg = self.cfg
     obs = self.wm_env.reset(start)
+    term_prob = None
     ret, aux_loss, survival = 0.0, 0.0, 1.0
     rollout: list[TensorDict] = []
     for t in range(cfg.horizon):
@@ -113,11 +115,15 @@ class BpttPolicyLearner:
       if cfg.survival_masking:
         survival = survival * (1 - term_prob)
       obs = next_obs
+    if term_prob is None:
+      raise ValueError("Policy horizon must be positive")
+    assert isinstance(ret, torch.Tensor)
     ret = ret + self._bootstrap(obs, survival, term_prob)
     loss = (-ret + aux_loss).mean()
     grad_norm = _optimize_step(
       self.actor_optimizers, loss, self.actor_params, 1.0, cfg.grad_clip_value
     )
+    assert grad_norm is not None
     return {
       "return": ret.mean().detach(),
       "grad_norm": grad_norm,
@@ -126,7 +132,7 @@ class BpttPolicyLearner:
     }
 
   def _bootstrap(
-    self, obs: TensorDict, survival: torch.Tensor, term_prob: torch.Tensor
+    self, obs: TensorDict, survival: float | torch.Tensor, term_prob: torch.Tensor
   ) -> torch.Tensor | float:
     """Value of the rollout's last state, discounted into its return."""
     del obs, survival, term_prob
@@ -146,12 +152,12 @@ class BpttPolicyLearner:
     return graph_state(modules, self.actor_optimizers)
 
 
-class ActorCriticPolicyLearner(BpttPolicyLearner):
+class ActorCriticPolicyLearner[Actor: nn.Module](BpttPolicyLearner[Actor]):
   """Actor-critic variant that adds a critic bootstrap and GAE critic update."""
 
   def __init__(
     self,
-    policy: nn.Module,
+    policy: Actor,
     critic: nn.Module,
     wm_env: WorldModelEnv,
     cfg: ActorCriticPolicyLearnerCfg,
@@ -163,7 +169,7 @@ class ActorCriticPolicyLearner(BpttPolicyLearner):
     self._v_max = self.wm_env.max_step_reward / (1 - self.cfg.gamma)
 
   def _bootstrap(
-    self, obs: TensorDict, survival: torch.Tensor, term_prob: torch.Tensor
+    self, obs: TensorDict, survival: float | torch.Tensor, term_prob: torch.Tensor
   ) -> torch.Tensor:
     self.critic.requires_grad_(False)
     value = self.critic(obs["critic"]).clamp(max=self._v_max).squeeze(-1)
@@ -173,10 +179,13 @@ class ActorCriticPolicyLearner(BpttPolicyLearner):
   def _fit_critic(
     self, rollout: list[TensorDict], last_obs: TensorDict
   ) -> dict[str, torch.Tensor]:
-    steps = torch.stack(rollout)
+    steps = stack_batches(rollout)
+    critic_obs = steps["critic"]
+    assert isinstance(critic_obs, torch.Tensor)
     with torch.no_grad():
-      values = self.critic(steps["critic"])
+      values = self.critic(critic_obs)
       last_value = self.critic(last_obs["critic"])
+    assert isinstance(self.cfg, ActorCriticPolicyLearnerCfg)
     returns = gae_returns(
       values,
       last_value,
@@ -185,7 +194,7 @@ class ActorCriticPolicyLearner(BpttPolicyLearner):
       self.cfg.gamma,
       self.cfg.lam,
     ).clamp(max=self._v_max)
-    obs, returns = steps["critic"].flatten(0, 1), returns.flatten(0, 1)
+    obs, returns = torch.flatten(critic_obs, 0, 1), returns.flatten(0, 1)
     perm = torch.randperm(len(returns) // 4 * 4, device=returns.device)
     self.critic.requires_grad_(True)
     losses = []

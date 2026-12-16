@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -67,7 +67,9 @@ class Dynamics(nn.Module):
     self.dt = representation.dt
     self._apply_prediction = representation.apply_prediction
 
-    self.register_buffer("action_scale", action_scale.clone())
+    self.action_scale: torch.Tensor
+    self.action_offset: torch.Tensor
+    self.register_buffer("action_scale", action_scale.clone()) # 把参数保存到模型中，但是不参与更新
     self.register_buffer("action_offset", action_offset.clone())
 
     self.state_normalizer = _CudaGraphNormalization(self.num_rep_state)
@@ -147,8 +149,9 @@ class MultiEncoderAE(nn.Module):
 
     self.obs_normalizer = _CudaGraphNormalization(obs_dim)
     self.goal_normalizers = nn.ModuleDict(
-      {ts.name: _CudaGraphNormalization(ts.goal_dim) for ts in task_specs}
+      {ts.name: _CudaGraphNormalization(ts.goal_dim) for ts in task_specs} # 每个ts是一个任务
     )
+    # 构造encoder和decoder
     self.encoders = nn.ModuleDict(
       {
         ts.name: build_mlp(ts.goal_dim, hidden_dims, output_dim=latent_dim)
@@ -161,7 +164,7 @@ class MultiEncoderAE(nn.Module):
       output_dim=action_dim,
     )
 
-    self.set_slot_mix(slot_mix)
+    self.set_slot_mix(slot_mix) # 设置每个任务分配比例
 
   def set_slot_mix(self, slot_mix: dict[str, float]) -> None:
     """Set fractional slot allocation per task. Missing entries default to 0."""
@@ -247,4 +250,6 @@ class MultiEncoderAE(nn.Module):
     ):
       if lo == hi:
         continue
-      self.goal_normalizers[name].update(obs_td[f"goal_{name}"][lo:hi])
+      cast(_CudaGraphNormalization, self.goal_normalizers[name]).update(
+        obs_td[f"goal_{name}"][lo:hi]
+      )

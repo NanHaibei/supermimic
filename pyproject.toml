@@ -33,6 +33,8 @@ pythonVersion = "3.13"
 venvPath = "."
 venv = ".venv"
 include = ["src"]
+# PyTorch re-exports public functions (e.g. torch.cat) from compiled bindings.
+reportPrivateImportUsage = "none"
 
 [dependency-groups]
 dev = [

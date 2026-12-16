@@ -14,12 +14,15 @@ opposite ``b1 x b2``), and the relative angular velocity in that frame is
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
-import mujoco
 import torch
 from mjlab.utils.lab_api.math import matrix_from_quat
 
 from supermimic.utils.helpers import small_matmul
+
+if TYPE_CHECKING:
+  from mujoco._structs import MjModel
 
 _TWO_PI = 2 * math.pi
 _SIN_CLAMP = 1e-6  # keeps asin' finite where |sin(u2)| reaches 1
@@ -37,7 +40,7 @@ def _damped(value: torch.Tensor, surrogate: torch.Tensor) -> torch.Tensor:
   return surrogate + (value - surrogate).detach()
 
 
-def _reduce(mj_model: mujoco.MjModel, body: int, row_of: dict, col_of: dict):
+def _reduce(mj_model: MjModel, body: int, row_of: dict, col_of: dict):
   """Constants of the chain from tracked ``body`` up to its tracked ancestor,
   padded to three joints: ``(parent_row, A, B, sign, qpos0, lo, hi, cols)``."""
   path = [body]
@@ -74,7 +77,7 @@ class AnalyticIK:
 
   def __init__(
     self,
-    mj_model: mujoco.MjModel,
+    mj_model: MjModel,
     body_ids: torch.Tensor,
     joint_q_adr: torch.Tensor,
     tracked_body_rows: torch.Tensor,
