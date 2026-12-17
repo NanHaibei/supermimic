@@ -420,6 +420,7 @@ class GenCoordRepresentation(StateRepresentation):
   root frame; poses and derived channels are integrated analytically.
   """
 
+  # 损失分组名称与标称误差配置名称之间的映射字典
   LOSS_WEIGHT_CONFIG = {
     **StateRepresentation.LOSS_WEIGHT_CONFIG,
     "joint_pos": "nominal_error_joint_pos",
@@ -429,11 +430,11 @@ class GenCoordRepresentation(StateRepresentation):
   def __init__(self, num_joints: int, default_joint_pos: torch.Tensor):
     super().__init__()
     self.num_joints = num_joints
-    self.full_state_dim = 13 + 2 * num_joints
-    self.rep_state_dim = rep_state_dim_from_num_joints(num_joints)
-    self.prediction_dim = 6 + num_joints  # [Δv_b(3), Δw_b(3), Δvj(N)]
+    self.full_state_dim = 13 + 2 * num_joints # 仿真器提供的完整物理状态维度
+    self.rep_state_dim = rep_state_dim_from_num_joints(num_joints) # 世界模型使用的状态表示维度
+    self.prediction_dim = 6 + num_joints  # [Δv_b(3), Δw_b(3), Δvj(N)] 世界模型神经网络的输出维度
     self._default_joint_pos = default_joint_pos
-    self.fk: ForwardKinematics  # set by bind
+    self.fk: ForwardKinematics  # set by bind 声明一个正运动学模块
 
   def bind(self, env: ManagerBasedRlEnv, sim_context: SimContext) -> None:
     self.fk = get_motion_command(env).motion.fk
@@ -479,7 +480,7 @@ class GenCoordRepresentation(StateRepresentation):
     root_quat = aux_state[..., 3:7]
     v_global = quat_apply(root_quat, next_v_cur) # 将当前base速度、角速度转换到世界坐标系下
     w_global = quat_apply(root_quat, next_w_cur)
-    v_pose = quat_apply(root_quat, v_b + c * dv_b) # 用于计算位置变化的等效速度、角速度
+    v_pose = quat_apply(root_quat, v_b + c * dv_b) # 先计算平均线速度 然后转到世界坐标系下
     w_pose = quat_apply(root_quat, w_b + c * dw_b)
     next_root_pos = root_pos + v_pose * dt # 更新base的位置、姿态
     next_root_quat = quat_integrate(root_quat, w_pose, dt)
@@ -490,7 +491,8 @@ class GenCoordRepresentation(StateRepresentation):
     world_down[..., 2] = -1.0
     next_g_b = quat_apply_inverse(next_root_quat, world_down)
 
-    next_aux = torch.cat([next_root_pos, next_root_quat], dim=-1)
+    # 下一时刻的辅助状态和表示状态
+    next_aux = torch.cat([next_root_pos, next_root_quat], dim=-1) # 世界坐标系下
     next_rep = torch.cat(
       [next_root_pos[..., 2:3], next_g_b, next_v_b, next_w_b, next_qj, next_vj],
       dim=-1,

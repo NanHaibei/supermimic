@@ -358,14 +358,19 @@ class SuperMimicRunner:
     raw_actions = actions.detach().clone()
     prev_action = self.action_manager.action.clone()
 
+    # 在环境中执行一步
     next_obs, rewards, dones, extras = self.env.step(actions)
 
+    # 保存超时的环境
     truncated = extras.get(
       "time_outs",
       torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.device),
     )
+
+    # 保存终止的环境
     terminated = dones.bool() & ~truncated
 
+    # 一帧需要保存的数据
     fields: dict[str, torch.Tensor] = {
       "state": curr_states,
       "action": raw_actions,
@@ -375,8 +380,10 @@ class SuperMimicRunner:
       "truncated": truncated,
       **extra_fields,
     }
+    # 保存到replay buffer中
     self.replay_buffer.insert(TensorDict(fields, batch_size=[self.env.num_envs]))
 
+    # 更新输入归一化器统计量
     self._pending_norm_updates.append(
       (curr_states.clone(), raw_actions.clone(), actor_td.detach().clone())
     )
@@ -524,31 +531,35 @@ class SuperMimicRunner:
       sim_actor_obs = obs["actor"].to(self.device)
 
       # Pre-step frames; env.step() advances time_steps in place.
-      motion_times = self.motion_cmd.time_steps.to(self.device).clone()
+      motion_times = self.motion_cmd.time_steps.to(self.device).clone() # 获取每个环境的当前正在跟踪参考动作的第几帧
 
-      rep_state = self._representation.represent(curr_states)
-      aux_state = self._representation.extract_aux_state(curr_states)
-      sim_ctx = self._sim_context.read(self.env.unwrapped)
-      actor_td = self._build_sim_obs_td(
+      rep_state = self._representation.represent(curr_states) # 获取机器人状态表示
+      aux_state = self._representation.extract_aux_state(curr_states) # 获取辅助状态
+      sim_ctx = self._sim_context.read(self.env.unwrapped) # 获取仿真上下文
+      actor_td = self._build_sim_obs_td( # actor网络的输入
         rep_state, aux_state, sim_actor_obs, motion_times
       )
 
-      actions = self.policy_learner.actor(actor_td)
+      actions = self.policy_learner.actor(actor_td) # actor输出action
 
+      # 需要放入replay buffer的额外字段，主要是仿真上下文和actor的观测
       extra_fields = {"sim_ctx": sim_ctx}
       if self._stores_actor_obs:
         extra_fields["actor_obs"] = sim_actor_obs
 
+      # 执行一步环境交互并保存轨迹
       next_obs, rewards, dones, extras = self._step_and_store(
         actions,
         curr_states,
         actor_td=actor_td,
         extra_fields=extra_fields,
       )
+      # 更新仿真历史
       self._advance_sim_history(next_obs["actor"].to(self.device), dones)
       terminated = self.env.unwrapped.termination_manager.terminated
       self.logger.process_env_step(rewards, terminated, extras)
 
+      # daptive sampling
       if self._sampler is not None:
         # A failure on a step that also times out counts as the time-out.
         manager = self.env.unwrapped.termination_manager
@@ -564,6 +575,7 @@ class SuperMimicRunner:
         if weights is not None:
           self.motion_cmd.set_sampling_distribution(weights)
 
+    # 使用刚刚采集的数据，更新 World Model 和 Actor 的归一化统计量，然后清空暂存列表。
     self._flush_normalization()
     return self.env.num_envs
 
@@ -577,10 +589,12 @@ class SuperMimicRunner:
     self._init_wandb(log_dir)
 
     self.env.reset()
+    # 初始化actor的观测缓冲区
     self._seed_sim_history()
 
     print(f"[INFO] Starting training loop for {self.cfg.max_iterations} iterations...")
 
+    # 设置网络的训练频率
     should_train = Ratio(
       self.env.num_envs
       / self.cfg.wm.num_batches
@@ -595,20 +609,25 @@ class SuperMimicRunner:
     policy_learn_time = 0.0
     loss_dict: dict[str, torch.Tensor] = {}
     log_count = 0
+    # 开一个线程把ckpt传到云端
     uploader = ThreadPoolExecutor(max_workers=1)
     upload: Future | None = None
 
     for step in range(self.cfg.max_iterations):
+      # 进行一个step、采集数据、保存到replay buffer中
       num_collected_steps += self.step()
 
       for _ in range(should_train(step)):
+        # 判断世界模型是否已经收集到足够的数据，如果没有就继续采集数据
         if self.replay_buffer.num_transitions < self.cfg.wm.horizon:
           continue
 
+        # 从replay buffer中采样数据，训练世界模型
         data = (
           self.replay_buffer.sample(self.cfg.wm.horizon, self.cfg.wm.batch_size)
           for _ in range(self.cfg.wm.num_batches)
         )
+        # 从replay buffer中采样起点，训练策略网络
         starts = (
           sample_start(
             self.replay_buffer, self.cfg.history_length, self.cfg.policy.batch_size
@@ -616,6 +635,7 @@ class SuperMimicRunner:
           for _ in range(self.cfg.policy.num_batches)
         )
 
+        # 训练世界模型和策略网络
         start_wm_time = time.time()
         wm_logs = self.world_model_learner.update(data)
         wm_learn_time += time.time() - start_wm_time
@@ -627,6 +647,7 @@ class SuperMimicRunner:
         loss_dict.update(wm_logs)
         loss_dict.update(policy_logs)
 
+      # 每隔 log_interval 步，打印日志并上传到 wandb
       if step % self.cfg.log_interval == 0:
         elapsed_time = time.time() - start_time
         total_train_time = wm_learn_time + policy_learn_time
@@ -648,6 +669,7 @@ class SuperMimicRunner:
         policy_learn_time = 0
         num_collected_steps = 0
 
+      # 每隔 save_interval 步，保存模型到本地，并上传到 wandb
       if step % self.cfg.save_interval == 0:
         assert wandb.run is not None  # _init_wandb ran before the loop
         # The previous version must be logged before its files are overwritten.
