@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import mjlab.tasks  # noqa: F401
 import tyro
@@ -15,9 +15,9 @@ import supermimic.tasks  # noqa: F401
 from supermimic.runners.supermimic_runner import SuperMimicRunner, SuperMimicRunnerCfg
 from supermimic.scripts.train_utils import (
   create_env,
-  download_registry_motions,
   setup_device,
 )
+from supermimic.utils.local_run import motions
 
 
 @dataclass
@@ -28,8 +28,9 @@ class TrainConfig:
   # Experiment & Environment
   num_envs: int = 4096
   device: str | None = None
-  registry_name: str | None = "supermimic/wandb-registry-motions/lafan_run1_subject5"
-  motion_file: str | None = None
+  motion_file: str = str(
+    Path(__file__).resolve().parents[3] / "datasets/lafan1/train"
+  )
 
   @staticmethod
   def from_task(task_id: str) -> "TrainConfig":
@@ -62,20 +63,8 @@ def main() -> None:
 
   motion_cfg = args.env.commands["motion"]
   assert isinstance(motion_cfg, MotionCommandCfg)
-  if args.motion_file:
-    # Local motions handed straight to MotionLoader (globs/concatenates).
-    if "," in args.motion_file:
-      motion_cfg.motion_file = [
-        os.path.expanduser(p.strip()) for p in args.motion_file.split(",")
-      ]
-    else:
-      motion_cfg.motion_file = os.path.expanduser(args.motion_file)
-    args.registry_name = None  # avoid linking a stale registry artifact for lineage
-    print(f"[INFO] Using local motion file: {args.motion_file}")
-  else:
-    motion_file = download_registry_motions(args.registry_name)
-    if motion_file is not None:
-      motion_cfg.motion_file = motion_file
+  motion_cfg.motion_file = motions(args.motion_file)
+  print(f"[INFO] Local motions: {motion_cfg.motion_file}")
 
   # Auto-detect representation from task_id if not explicitly set
   if "MaxCoord" in chosen_task and args.runner.representation == "gencoord":
@@ -94,7 +83,6 @@ def main() -> None:
     env=env,
     cfg=args.runner,
     task_id=chosen_task,
-    registry_name=args.registry_name,
     device=device,
   )
 

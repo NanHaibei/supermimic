@@ -6,11 +6,10 @@ from collections import deque
 from collections.abc import Mapping
 
 import torch
-import wandb
 
 
 class Logger:
-  """Episode statistics of the real env, logged as one W&B row and one console
+  """Episode statistics of the real env, logged as one SwanLab row and one console
   block per log call."""
 
   def __init__(
@@ -156,6 +155,8 @@ class Logger:
     width: int = 80,
     pad: int = 40,
   ) -> None:
+    import swanlab
+
     iteration_time = collect_time + wm_learn_time + policy_learn_time
     self.tot_timesteps += num_collected_steps
     self.tot_time += iteration_time
@@ -176,7 +177,7 @@ class Logger:
       row["Train/mean_reward"] = statistics.mean(self.rewbuffer)
       row["Train/mean_episode_length"] = statistics.mean(self.lenbuffer)
     row |= {k if "/" in k else f"Episode/{k}": v for k, v in extras.items()}
-    wandb.log(row, step=it)
+    swanlab.log(row | {"Progress/environment_steps": self.tot_timesteps}, step=it)
     print(
       self._build_console_log(
         it,

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
+import sys
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -9,7 +11,6 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 import torch
 import tyro
-import wandb
 from tensordict import TensorDict
 
 from supermimic.envs.world_model_env import WorldModelEnv, sample_start
@@ -37,7 +38,6 @@ from supermimic.utils.helpers import (
   unpack_obs_dims,
 )
 from supermimic.utils.logger import Logger
-from supermimic.utils.wandb_artifacts import download_model_dir, log_model_artifact
 
 if TYPE_CHECKING:
   from mjlab.rl import RslRlVecEnvWrapper
@@ -50,9 +50,11 @@ ActorCriticCfg = Annotated[
 
 @dataclass
 class SuperMimicRunnerCfg:
-  wandb_project: str = "supermimic"
+  swanlab_project: str = "supermimic"
+  swanlab_experiment_name: str | None = None
   run_name: str | None = None
-  wandb_run_path: str | None = None
+  swanlab_mode: Literal["auto", "offline", "online"] = "auto"
+  wm_checkpoint: str | None = None
   headless: bool = True
   buffer_size: int = 1000
   representation: str = "gencoord"  # "gencoord" or "maxcoord"
@@ -201,15 +203,6 @@ def build_actor(
   ).to(device)
 
 
-def load_wandb_checkpoint(wandb_run_path: str, wm: WorldModel, device: str) -> None:
-  """Warm-start ``wm`` from another W&B run's world-model bundle."""
-  print(f"[INFO] Loading World Model from W&B: {wandb_run_path}")
-  run = wandb.Api().run(wandb_run_path)
-  wm.load_bundle(
-    torch.load(download_model_dir(run) / "world_model.pt", map_location=device)
-  )
-
-
 class Ratio:
   def __init__(self, ratio: float) -> None:
     self._ratio = ratio
@@ -243,13 +236,11 @@ class SuperMimicRunner:
     env: RslRlVecEnvWrapper,
     cfg: SuperMimicRunnerCfg,
     task_id: str,
-    registry_name: str | None = None,
     device: str = "cuda:0",
   ):
     self.env = env
     self.cfg = cfg
     self.task_id = task_id
-    self.registry_name = registry_name
     self.device = device
 
     self._init_common()
@@ -271,8 +262,9 @@ class SuperMimicRunner:
     self._num_goals = wm.num_goals
     self._num_actions = wm.num_actions
 
-    if self.cfg.wandb_run_path is not None:
-      load_wandb_checkpoint(self.cfg.wandb_run_path, wm, self.device)
+    if self.cfg.wm_checkpoint:
+      path = Path(self.cfg.wm_checkpoint).expanduser()
+      wm.load_bundle(torch.load(path, map_location=self.device, weights_only=True))
 
     self.action_manager = self.env.unwrapped.action_manager
     self.motion_cmd = get_motion_command(self.env.unwrapped)
@@ -400,42 +392,48 @@ class SuperMimicRunner:
 
   def _create_log_dir(self) -> Path:
     """Create and return a timestamped log directory."""
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    log_dir = Path("logs", self.task_id, timestamp)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
+    root = Path(
+      os.environ.get(
+        "SUPERMIMIC_RUNS", Path(__file__).resolve().parents[3] / "agent_ws/swanlab/runs"
+      )
+    )
+    log_dir = root / self.task_id / timestamp
+    log_dir.mkdir(parents=True)
     print(f"[INFO] Logging to {log_dir}")
     return log_dir
 
-  def _init_wandb(self, log_dir: Path) -> None:
-    """Initialize the W&B run and link the registry artifacts."""
-    wandb_config = {
+  def _init_swanlab(self, log_dir: Path) -> None:
+    secret = Path("/run/secrets/swanlab/.netrc")
+    mode = self.cfg.swanlab_mode
+    if mode == "auto":
+      mode = "online" if secret.is_file() else "offline"
+    if mode == "online":
+      if not secret.is_file():
+        raise RuntimeError("Online logging requires the platform SwanLab secret")
+      os.environ["SWANLAB_ROOT"] = str(secret.parent)
+    config = {
+      "task_id": self.task_id,
+      "motion_file": self.motion_cmd.cfg.motion_file,
       "env_cfg": asdict(self.env.cfg),
       "runner_cfg": asdict(self.cfg),
+      "mode": mode,
     }
+    serialized = json.dumps(config, default=str, indent=2)
+    (log_dir / "config.json").write_text(serialized)
+    import swanlab
 
-    default_name = f"{self.task_id}-{log_dir.name}"
-    run = wandb.init(
-      project=self.cfg.wandb_project,
-      name=self.cfg.run_name or default_name,
-      config=wandb_config,
+    run = swanlab.init(
+      project=self.cfg.swanlab_project,
+      experiment_name=self.cfg.swanlab_experiment_name
+      or self.cfg.run_name
+      or f"{self.task_id}-{log_dir.name}",
+      mode=mode,
+      logdir=str(log_dir / "swanlab"),
+      config=json.loads(serialized),
     )
-
-    if self.registry_name:
-      api = wandb.Api()
-      for name in self.registry_name.split(","):
-        name = name.strip()
-        if ":" not in name:
-          name = name + ":latest"
-        print(f"[INFO] Linking registry artifact: {name}")
-        artifact = api.artifact(name)
-        run.use_artifact(artifact)
-
-  def _cleanup(self) -> None:
-    """Close environment and finish W&B run."""
-    env_close_fn = getattr(self.env, "close", None)
-    if env_close_fn:
-      env_close_fn()
-    wandb.finish()
+    if mode == "online" and not run.url:
+      raise RuntimeError("SwanLab failed to start an online run")
 
   def _init_policy(self) -> None:
     actor = build_actor(self.cfg, self._wm, self.device)
@@ -531,16 +529,18 @@ class SuperMimicRunner:
       sim_actor_obs = obs["actor"].to(self.device)
 
       # Pre-step frames; env.step() advances time_steps in place.
-      motion_times = self.motion_cmd.time_steps.to(self.device).clone() # 获取每个环境的当前正在跟踪参考动作的第几帧
+      motion_times = self.motion_cmd.time_steps.to(
+        self.device
+      ).clone()  # 获取每个环境的当前正在跟踪参考动作的第几帧
 
-      rep_state = self._representation.represent(curr_states) # 获取机器人状态表示
-      aux_state = self._representation.extract_aux_state(curr_states) # 获取辅助状态
-      sim_ctx = self._sim_context.read(self.env.unwrapped) # 获取仿真上下文
-      actor_td = self._build_sim_obs_td( # actor网络的输入
+      rep_state = self._representation.represent(curr_states)  # 获取机器人状态表示
+      aux_state = self._representation.extract_aux_state(curr_states)  # 获取辅助状态
+      sim_ctx = self._sim_context.read(self.env.unwrapped)  # 获取仿真上下文
+      actor_td = self._build_sim_obs_td(  # actor网络的输入
         rep_state, aux_state, sim_actor_obs, motion_times
       )
 
-      actions = self.policy_learner.actor(actor_td) # actor输出action
+      actions = self.policy_learner.actor(actor_td)  # actor输出action
 
       # 需要放入replay buffer的额外字段，主要是仿真上下文和actor的观测
       extra_fields = {"sim_ctx": sim_ctx}
@@ -585,9 +585,25 @@ class SuperMimicRunner:
       self.policy_learner.actor.update_normalization(actor_td)
 
   def run(self) -> None:
-    log_dir = self._create_log_dir()
-    self._init_wandb(log_dir)
+    import swanlab
 
+    try:
+      log_dir = self._create_log_dir()
+      self._init_swanlab(log_dir)
+      self._train(log_dir)
+    finally:
+      try:
+        if hasattr(self.env, "close"):
+          self.env.close()
+      finally:
+        if swanlab.has_run():
+          error = sys.exception()
+          if error is None:
+            swanlab.finish()
+          else:
+            swanlab.finish(state="crashed", error=type(error).__name__)
+
+  def _train(self, log_dir: Path) -> None:
     self.env.reset()
     # 初始化actor的观测缓冲区
     self._seed_sim_history()
@@ -609,10 +625,6 @@ class SuperMimicRunner:
     policy_learn_time = 0.0
     loss_dict: dict[str, torch.Tensor] = {}
     log_count = 0
-    # 开一个线程把ckpt传到云端
-    uploader = ThreadPoolExecutor(max_workers=1)
-    upload: Future | None = None
-
     for step in range(self.cfg.max_iterations):
       # 进行一个step、采集数据、保存到replay buffer中
       num_collected_steps += self.step()
@@ -647,7 +659,7 @@ class SuperMimicRunner:
         loss_dict.update(wm_logs)
         loss_dict.update(policy_logs)
 
-      # 每隔 log_interval 步，打印日志并上传到 wandb
+      # 每隔 log_interval 步，打印日志并上传到 SwanLab
       if step % self.cfg.log_interval == 0:
         elapsed_time = time.time() - start_time
         total_train_time = wm_learn_time + policy_learn_time
@@ -669,35 +681,28 @@ class SuperMimicRunner:
         policy_learn_time = 0
         num_collected_steps = 0
 
-      # 每隔 save_interval 步，保存模型到本地，并上传到 wandb
-      if step % self.cfg.save_interval == 0:
-        assert wandb.run is not None  # _init_wandb ran before the loop
-        # The previous version must be logged before its files are overwritten.
-        if upload is not None:
-          upload.result()
-        world_model_path = str(log_dir / "world_model.pt")
-        actor_path = str(log_dir / "actor.pt")
-        torch.save(self._wm.bundle(), world_model_path)
-        torch.save(self.policy_learner.actor.state_dict(), actor_path)
-        checkpoint_files = [world_model_path, actor_path]
-        critic = getattr(self.policy_learner, "critic", None)
-        if critic is not None:
-          critic_path = str(log_dir / "critic.pt")
-          torch.save(critic.state_dict(), critic_path)
-          checkpoint_files.append(critic_path)
-        # Skip ONNX export on huge datasets.
-        if (
-          self._representation.actor_obs_mode == "proprio"
-          and self.motion.time_step_total <= 15_000
-        ):
-          checkpoint_files += export_actor_as_onnx(
-            actor=self.policy_learner.actor,
-            env=self.env.unwrapped,
-            path=str(log_dir),
-            run_name=wandb.run.name or log_dir.name,
-            term_widths=self._representation.proprio_term_widths(self._num_actions),
-          )
-        upload = uploader.submit(log_model_artifact, checkpoint_files)
+      if step % self.cfg.save_interval == 0 or step == self.cfg.max_iterations - 1:
+        self._save_checkpoint(log_dir, step)
 
-    uploader.shutdown()
-    self._cleanup()
+  def _save_checkpoint(self, log_dir: Path, step: int) -> None:
+    directory = log_dir / f"step_{step:08d}"
+    pending = directory.with_suffix(".partial")
+    pending.mkdir()
+    torch.save(self._wm.bundle(), pending / "world_model.pt")
+    torch.save(self.policy_learner.actor.state_dict(), pending / "actor.pt")
+    critic = getattr(self.policy_learner, "critic", None)
+    if critic is not None:
+      torch.save(critic.state_dict(), pending / "critic.pt")
+    if (
+      self._representation.actor_obs_mode == "proprio"
+      and self.motion.time_step_total <= 15_000
+    ):
+      export_actor_as_onnx(
+        actor=self.policy_learner.actor,
+        env=self.env.unwrapped,
+        path=str(pending),
+        run_name=self.cfg.run_name or log_dir.name,
+        term_widths=self._representation.proprio_term_widths(self._num_actions),
+      )
+    (pending / "config.json").write_bytes((log_dir / "config.json").read_bytes())
+    pending.rename(directory)
